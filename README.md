@@ -6,7 +6,7 @@ MCP server and CLI for your YouTube subscriptions. Exposes your feed, channel up
 
 ## Quick Start
 
-**Prerequisites:** Node.js 18+, Google account with YouTube Data API v3 enabled.
+**Prerequisites:** Node.js 20.12+, Google account with YouTube Data API v3 enabled.
 
 **1. Google Cloud (one-time)**
 
