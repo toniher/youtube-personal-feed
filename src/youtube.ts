@@ -14,6 +14,26 @@ import type { FeedVideo, SubscriptionItem, VideoDetail } from "./types.js";
 
 const SUBSCRIPTIONS_TTL_MS = 30 * 60 * 1000;
 const UPLOADS_TTL_MS = 10 * 60 * 1000;
+export const MAX_CACHE_ENTRIES = 500;
+export const MAX_SUBSCRIPTION_PAGES = 50;
+const MAX_ERROR_MESSAGE_LENGTH = 300;
+
+const QUOTA_ERROR_REASONS = new Set([
+  "quotaExceeded",
+  "dailyLimitExceeded",
+  "rateLimitExceeded",
+  "userRateLimitExceeded",
+]);
+
+const ACCESS_DENIED_REASONS = new Set([
+  "accessNotConfigured",
+  "playlistItemsNotAccessible",
+  "subscriptionForbidden",
+  "insufficientPermissions",
+  "forbidden",
+  "channelClosed",
+  "channelSuspended",
+]);
 
 export function uploadsPlaylistId(channelId: string): string {
   return channelId.startsWith("UC") ? `UU${channelId.slice(2)}` : channelId;
@@ -22,6 +42,75 @@ export function uploadsPlaylistId(channelId: string): string {
 interface CacheEntry<T> {
   expiresAt: number;
   value: T;
+}
+
+function setBoundedCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number,
+  maxEntries: number = MAX_CACHE_ENTRIES,
+): void {
+  const now = Date.now();
+  cache.delete(key);
+  if (cache.size >= maxEntries) {
+    for (const [k, entry] of cache) {
+      if (entry.expiresAt <= now) cache.delete(k);
+    }
+  }
+  while (cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
+  cache.set(key, { expiresAt: now + ttlMs, value });
+}
+
+function extractApiErrorReason(err: unknown): string | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const record = err as Record<string, unknown>;
+  const directErrors = record.errors;
+  if (
+    Array.isArray(directErrors) &&
+    directErrors[0] &&
+    typeof directErrors[0] === "object"
+  ) {
+    const reason = (directErrors[0] as Record<string, unknown>).reason;
+    if (typeof reason === "string") return reason;
+  }
+  const response = record.response;
+  if (response && typeof response === "object") {
+    const data = (response as Record<string, unknown>).data;
+    if (data && typeof data === "object") {
+      const errorObj = (data as Record<string, unknown>).error;
+      if (errorObj && typeof errorObj === "object") {
+        const nestedErrors = (errorObj as Record<string, unknown>).errors;
+        if (
+          Array.isArray(nestedErrors) &&
+          nestedErrors[0] &&
+          typeof nestedErrors[0] === "object"
+        ) {
+          const reason = (nestedErrors[0] as Record<string, unknown>).reason;
+          if (typeof reason === "string") return reason;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+function sanitizeErrorMessage(message: string): string {
+  const redacted = message
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
+    .replace(
+      /((?:access_token|refresh_token|client_secret|key)=)[^&\s"']+/gi,
+      "$1[REDACTED]",
+    )
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim();
+  if (redacted.length <= MAX_ERROR_MESSAGE_LENGTH) return redacted;
+  return `${redacted.slice(0, MAX_ERROR_MESSAGE_LENGTH)}...`;
 }
 
 export class AuthError extends Error {}
@@ -108,18 +197,41 @@ export class YouTubeClient {
   }
 
   public static mapError(err: unknown): never {
-    const message = err instanceof Error ? err.message : String(err);
-    if (/(quotaExceeded|quota exceeded|403)/i.test(message)) {
+    const reason = extractApiErrorReason(err);
+    if (reason && QUOTA_ERROR_REASONS.has(reason)) {
       throw new QuotaError(
         "YouTube API quota exceeded (default 10,000 units/day). Wait until tomorrow or request more quota.",
       );
     }
-    if (/(invalid_grant|Invalid Credentials|401)/i.test(message)) {
+    if (reason && ACCESS_DENIED_REASONS.has(reason)) {
+      throw new Error(`YouTube API access denied (${reason}).`);
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    if (/(quotaExceeded|quota exceeded|dailyLimitExceeded)/i.test(message)) {
+      throw new QuotaError(
+        "YouTube API quota exceeded (default 10,000 units/day). Wait until tomorrow or request more quota.",
+      );
+    }
+    if (
+      /(accessNotConfigured|playlistItemsNotAccessible|insufficientPermissions)/i.test(
+        message,
+      )
+    ) {
+      throw new Error(
+        `YouTube API access denied: ${sanitizeErrorMessage(message)}`,
+      );
+    }
+    if (/\b403\b/.test(message)) {
+      throw new QuotaError(
+        "YouTube API quota exceeded (default 10,000 units/day). Wait until tomorrow or request more quota.",
+      );
+    }
+    if (/(invalid_grant|Invalid Credentials|\b401\b)/i.test(message)) {
       throw new AuthError(
         "YouTube authorization failed or was revoked. Re-run `youtube-personal-feed-auth` (or `npm run auth`).",
       );
     }
-    throw new Error(`YouTube API error: ${message}`);
+    throw new Error(`YouTube API error: ${sanitizeErrorMessage(message)}`);
   }
 
   async listSubscriptions(
@@ -147,7 +259,9 @@ export class YouTubeClient {
 
   private async fetchAllSubscriptions(): Promise<SubscriptionItem[]> {
     const out: SubscriptionItem[] = [];
+    const seenPageTokens = new Set<string>();
     let pageToken: string | undefined;
+    let pages = 0;
     do {
       const res = await this.api.subscriptions
         .list({
@@ -172,7 +286,17 @@ export class YouTubeClient {
           channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}`,
         });
       }
-      pageToken = res.data.nextPageToken ?? undefined;
+      pages += 1;
+      const next = res.data.nextPageToken ?? undefined;
+      if (
+        !next ||
+        seenPageTokens.has(next) ||
+        pages >= MAX_SUBSCRIPTION_PAGES
+      ) {
+        break;
+      }
+      seenPageTokens.add(next);
+      pageToken = next;
     } while (pageToken);
     return out;
   }
@@ -193,8 +317,11 @@ export class YouTubeClient {
   ): Promise<FeedVideo[]> {
     const key = playlistId;
     const cached = this.playlistCache.get(key);
-    if (!forceRefresh && cached && cached.expiresAt > Date.now()) {
-      return cached.value.slice(0, maxResults);
+    if (!forceRefresh && cached) {
+      if (cached.expiresAt > Date.now()) {
+        return cached.value.slice(0, maxResults);
+      }
+      this.playlistCache.delete(key);
     }
     const out: FeedVideo[] = [];
     const res = await this.api.playlistItems
@@ -221,10 +348,7 @@ export class YouTubeClient {
       });
     }
     const unique = dedupeByVideoId(out);
-    this.playlistCache.set(key, {
-      expiresAt: Date.now() + UPLOADS_TTL_MS,
-      value: unique,
-    });
+    setBoundedCache(this.playlistCache, key, unique, UPLOADS_TTL_MS);
     return unique.slice(0, maxResults);
   }
 
@@ -237,7 +361,10 @@ export class YouTubeClient {
 
   async getVideoDetail(videoId: string): Promise<VideoDetail> {
     const cached = this.videoCache.get(videoId);
-    if (cached && cached.expiresAt > Date.now()) return cached.value;
+    if (cached) {
+      if (cached.expiresAt > Date.now()) return cached.value;
+      this.videoCache.delete(videoId);
+    }
 
     const res = await this.api.videos
       .list({
@@ -265,10 +392,7 @@ export class YouTubeClient {
       commentCount: item.statistics?.commentCount ?? null,
       liveBroadcastContent: snippet?.liveBroadcastContent ?? "none",
     };
-    this.videoCache.set(videoId, {
-      expiresAt: Date.now() + UPLOADS_TTL_MS,
-      value: detail,
-    });
+    setBoundedCache(this.videoCache, videoId, detail, UPLOADS_TTL_MS);
     return detail;
   }
 

@@ -18,6 +18,8 @@ import {
 } from "../src/types.js";
 import {
   dedupeByVideoId,
+  MAX_CACHE_ENTRIES,
+  MAX_SUBSCRIPTION_PAGES,
   persistTokens,
   uploadsPlaylistId,
   YouTubeClient,
@@ -635,4 +637,87 @@ test("persistTokens writes atomically with 0o700 dir and 0o600 file permissions"
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Bounded caches, pagination limits & mapError sanitization (L4 / error handling)
+// ---------------------------------------------------------------------------
+
+test("mapError distinguishes structured non-quota 403 from QuotaError", () => {
+  const err = Object.assign(new Error("Request failed with status code 403"), {
+    errors: [{ reason: "playlistItemsNotAccessible" }],
+  });
+  assert.throws(
+    () => YouTubeClient.mapError(err),
+    (thrown: Error) =>
+      thrown.constructor.name === "Error" &&
+      thrown.message.includes("playlistItemsNotAccessible"),
+  );
+});
+
+test("mapError redacts secrets and truncates oversized upstream messages", () => {
+  const raw = `Upstream failed with Bearer secretToken123 client_secret=topsecret ${"x".repeat(500)}`;
+  assert.throws(
+    () => YouTubeClient.mapError(new Error(raw)),
+    (thrown: Error) =>
+      !thrown.message.includes("secretToken123") &&
+      !thrown.message.includes("topsecret") &&
+      thrown.message.includes("[REDACTED]") &&
+      thrown.message.length <= 340,
+  );
+});
+
+test("listSubscriptions stops on repeated nextPageToken and enforces page cap", async (t) => {
+  const repeatedMock = t.mock.fn(async () => ({
+    data: { items: [], nextPageToken: "same-token" },
+  }));
+  const client1 = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: repeatedMock } } as never,
+  );
+  await client1.listSubscriptions(50);
+  assert.strictEqual(repeatedMock.mock.callCount(), 2);
+
+  let page = 0;
+  const infiniteMock = t.mock.fn(async () => {
+    page += 1;
+    return { data: { items: [], nextPageToken: `page-${page}` } };
+  });
+  const client2 = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: infiniteMock } } as never,
+  );
+  await client2.listSubscriptions(50);
+  assert.strictEqual(infiniteMock.mock.callCount(), MAX_SUBSCRIPTION_PAGES);
+});
+
+test("videoCache evicts oldest entries beyond MAX_CACHE_ENTRIES", async (t) => {
+  const videosMock = t.mock.fn(async ({ id }: { id: string[] }) => ({
+    data: {
+      items: [
+        {
+          snippet: {
+            title: `Video ${id[0]}`,
+            channelId: "UC1",
+            channelTitle: "Chan",
+            publishedAt: "2026-01-01T00:00:00Z",
+          },
+        },
+      ],
+    },
+  }));
+  const client = new YouTubeClient(
+    {} as never,
+    { videos: { list: videosMock } } as never,
+  );
+  for (let i = 0; i <= MAX_CACHE_ENTRIES; i += 1) {
+    await client.getVideoDetail(`vid_${i}`);
+  }
+  const callsBefore = videosMock.mock.callCount();
+  // Most recent entry is still cached
+  await client.getVideoDetail(`vid_${MAX_CACHE_ENTRIES}`);
+  assert.strictEqual(videosMock.mock.callCount(), callsBefore);
+  // Oldest entry (vid_0) was evicted and triggers a fresh fetch
+  await client.getVideoDetail("vid_0");
+  assert.strictEqual(videosMock.mock.callCount(), callsBefore + 1);
 });
