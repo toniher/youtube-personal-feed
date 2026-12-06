@@ -6,7 +6,13 @@ import { z } from "zod";
 import { loadEnv } from "./config.js";
 import { AuthError, createClient, QuotaError } from "./youtube.js";
 import type { YouTubeClient } from "./youtube.js";
-import type { FeedVideo, SubscriptionItem, VideoDetail } from "./types.js";
+import {
+  queryInputSchema,
+  youtubeIdInputSchema,
+  type FeedVideo,
+  type SubscriptionItem,
+  type VideoDetail,
+} from "./types.js";
 import { getVersion } from "./version.js";
 
 const maxResultsSchema = z
@@ -50,8 +56,7 @@ server.tool(
   "list_subscriptions",
   "List YouTube channels the authenticated user is subscribed to.",
   {
-    query: z
-      .string()
+    query: queryInputSchema
       .optional()
       .describe(
         "Optional case-insensitive substring to filter channels by title.",
@@ -98,8 +103,7 @@ server.tool(
       .nullable()
       .optional()
       .describe("Only return videos published within the last N days."),
-    channelId: z
-      .string()
+    channelId: youtubeIdInputSchema
       .optional()
       .describe(
         "Restrict the feed to a single subscribed channel by its channel ID.",
@@ -125,7 +129,7 @@ server.tool(
   "list_channel_uploads",
   "List the most recent uploads of a specific channel (not required to be subscribed).",
   {
-    channelId: z.string().describe("The YouTube channel ID (UC...)."),
+    channelId: youtubeIdInputSchema.describe("The YouTube channel ID (UC...)."),
     maxResults: maxResultsSchema,
   },
   { openWorldHint: false },
@@ -148,11 +152,9 @@ server.tool(
   "list_playlist",
   "List videos from any YouTube playlist ID (e.g. LL for Liked Videos or custom PL...).",
   {
-    playlistId: z
-      .string()
-      .describe(
-        "The YouTube playlist ID (e.g. 'LL' for Liked Videos or 'PL...').",
-      ),
+    playlistId: youtubeIdInputSchema.describe(
+      "The YouTube playlist ID (e.g. 'LL' for Liked Videos or 'PL...').",
+    ),
     maxResults: maxResultsSchema,
   },
   { openWorldHint: false },
@@ -191,9 +193,9 @@ server.tool(
   "get_video",
   "Get details for a single YouTube video by ID.",
   {
-    videoId: z
-      .string()
-      .describe("The YouTube video ID (from the watch?v= URL)."),
+    videoId: youtubeIdInputSchema.describe(
+      "The YouTube video ID (from the watch?v= URL).",
+    ),
   },
   { openWorldHint: false },
   async ({ videoId }) => {

@@ -1,5 +1,13 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
 import { google } from "googleapis";
 import { loadEnv, tokenFilePath } from "./config.js";
 import type { FeedVideo, SubscriptionItem, VideoDetail } from "./types.js";
@@ -53,10 +61,33 @@ function createOAuthClient(): OAuth2Client {
   return client;
 }
 
-export function persistTokens(tokens: Record<string, unknown>): void {
-  const path = tokenFilePath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+export function persistTokens(
+  tokens: Record<string, unknown>,
+  targetPath: string = tokenFilePath(),
+): void {
+  const dir = dirname(targetPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {}
+  }
+  const tmpPath = join(
+    dir,
+    `.token.${process.pid}.${randomBytes(6).toString("hex")}.tmp`,
+  );
+  try {
+    writeFileSync(tmpPath, JSON.stringify(tokens, null, 2), { mode: 0o600 });
+    if (process.platform !== "win32") {
+      chmodSync(tmpPath, 0o600);
+    }
+    renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
 }
 
 export class YouTubeClient {
@@ -138,7 +169,7 @@ export class YouTubeClient {
           description: snippet.description ?? "",
           thumbnailUrl: snippet.thumbnails?.default?.url ?? null,
           publishedAt: snippet.publishedAt ?? null,
-          channelUrl: `https://www.youtube.com/channel/${channelId}`,
+          channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}`,
         });
       }
       pageToken = res.data.nextPageToken ?? undefined;
@@ -185,7 +216,7 @@ export class YouTubeClient {
         channelTitle:
           snippet.videoOwnerChannelTitle ?? snippet.channelTitle ?? channelId,
         publishedAt: snippet.publishedAt ?? "",
-        videoUrl: `https://www.youtube.com/watch?v=${videoId}`,
+        videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
         description: snippet.description ?? undefined,
       });
     }
@@ -223,9 +254,9 @@ export class YouTubeClient {
       channelId: snippet?.channelId ?? "",
       channelTitle: snippet?.channelTitle ?? "",
       publishedAt: snippet?.publishedAt ?? "",
-      videoUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
       channelUrl: snippet?.channelId
-        ? `https://www.youtube.com/channel/${snippet.channelId}`
+        ? `https://www.youtube.com/channel/${encodeURIComponent(snippet.channelId)}`
         : "",
       description: snippet?.description ?? undefined,
       duration: item.contentDetails?.duration ?? null,

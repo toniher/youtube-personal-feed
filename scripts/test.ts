@@ -1,11 +1,27 @@
+import {
+  chmodSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert";
+import { buildBrowserCommand, isValidOAuthState } from "../src/auth.js";
+import {
+  queryInputSchema,
+  youtubeIdInputSchema,
+  type FeedVideo,
+} from "../src/types.js";
 import {
   dedupeByVideoId,
+  persistTokens,
   uploadsPlaylistId,
   YouTubeClient,
 } from "../src/youtube.js";
-import type { FeedVideo } from "../src/types.js";
 
 function video(videoId: string, title: string): FeedVideo {
   return {
@@ -490,4 +506,133 @@ test("listSubscriptions filters by query case-insensitively", async (t) => {
   const result = await client.listSubscriptions(50, "running");
   assert.strictEqual(result.length, 1);
   assert.strictEqual(result[0]!.title, "Running Club");
+});
+
+// ---------------------------------------------------------------------------
+// buildBrowserCommand (M2: safe cross-platform URL launch)
+// ---------------------------------------------------------------------------
+
+test("buildBrowserCommand uses rundll32 on win32 and preserves query params", () => {
+  const authUrl =
+    "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&prompt=consent&client_id=abc";
+  const [bin, args] = buildBrowserCommand(authUrl, "win32");
+  assert.strictEqual(bin, "rundll32");
+  assert.deepStrictEqual(args, ["url.dll,FileProtocolHandler", authUrl]);
+});
+
+test("buildBrowserCommand uses open on darwin and xdg-open on linux", () => {
+  const authUrl = "https://accounts.google.com/o/oauth2/v2/auth?a=1&b=2";
+  assert.deepStrictEqual(buildBrowserCommand(authUrl, "darwin"), [
+    "open",
+    [authUrl],
+  ]);
+  assert.deepStrictEqual(buildBrowserCommand(authUrl, "linux"), [
+    "xdg-open",
+    [authUrl],
+  ]);
+});
+
+test("buildBrowserCommand rejects non-HTTPS and malformed URLs", () => {
+  assert.throws(
+    () => buildBrowserCommand("http://example.com", "win32"),
+    /non-HTTPS/i,
+  );
+  assert.throws(
+    () => buildBrowserCommand("file:///C:/Windows/calc.exe", "win32"),
+    /non-HTTPS/i,
+  );
+  assert.throws(
+    () => buildBrowserCommand("javascript:alert(1)", "linux"),
+    /non-HTTPS/i,
+  );
+  assert.throws(() => buildBrowserCommand("not a url", "win32"), TypeError);
+});
+
+// ---------------------------------------------------------------------------
+// isValidOAuthState (M1: constant-time OAuth state verification)
+// ---------------------------------------------------------------------------
+
+test("isValidOAuthState accepts matching state and rejects mismatches", () => {
+  const expected = "0123456789abcdef0123456789abcdef";
+  assert.strictEqual(isValidOAuthState(expected, expected), true);
+  assert.strictEqual(isValidOAuthState(null, expected), false);
+  assert.strictEqual(isValidOAuthState("", expected), false);
+  assert.strictEqual(isValidOAuthState("short", expected), false);
+  assert.strictEqual(
+    isValidOAuthState("0123456789abcdef0123456789abcde0", expected),
+    false,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Input schemas (M3: boundary ID & query validation)
+// ---------------------------------------------------------------------------
+
+test("youtubeIdInputSchema accepts valid YouTube IDs and rejects delimiters", () => {
+  for (const id of [
+    "LL",
+    "64wtzsSQx84",
+    "UCJaGVXG4KgOUXUtcmAHAOdA",
+    "PL_abc-123",
+    "OLAK5uy_n0123456789abcdef",
+  ]) {
+    assert.strictEqual(youtubeIdInputSchema.safeParse(id).success, true);
+  }
+  for (const bad of [
+    "",
+    "a,b",
+    "abc&foo=bar",
+    "../etc/passwd",
+    "id with spaces",
+    "id?x=1",
+    "a".repeat(129),
+  ]) {
+    assert.strictEqual(youtubeIdInputSchema.safeParse(bad).success, false);
+  }
+});
+
+test("queryInputSchema enforces max length", () => {
+  assert.strictEqual(queryInputSchema.safeParse("running club").success, true);
+  assert.strictEqual(queryInputSchema.safeParse("a".repeat(200)).success, true);
+  assert.strictEqual(
+    queryInputSchema.safeParse("a".repeat(201)).success,
+    false,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// persistTokens (M4: atomic write & restrictive permissions)
+// ---------------------------------------------------------------------------
+
+test("persistTokens writes atomically with 0o700 dir and 0o600 file permissions", () => {
+  const root = mkdtempSync(join(tmpdir(), "yt-personal-feed-test-"));
+  try {
+    const dir = join(root, "config");
+    const tokenPath = join(dir, "token.json");
+    persistTokens({ access_token: "first" }, tokenPath);
+
+    assert.deepStrictEqual(JSON.parse(readFileSync(tokenPath, "utf8")), {
+      access_token: "first",
+    });
+    assert.deepStrictEqual(readdirSync(dir), ["token.json"]);
+
+    if (process.platform !== "win32") {
+      assert.strictEqual(statSync(dir).mode & 0o777, 0o700);
+      assert.strictEqual(statSync(tokenPath).mode & 0o777, 0o600);
+
+      // Loosen existing permissions and verify overwrite re-tightens both.
+      chmodSync(dir, 0o755);
+      chmodSync(tokenPath, 0o644);
+      persistTokens({ access_token: "second" }, tokenPath);
+
+      assert.strictEqual(statSync(dir).mode & 0o777, 0o700);
+      assert.strictEqual(statSync(tokenPath).mode & 0o777, 0o600);
+      assert.deepStrictEqual(JSON.parse(readFileSync(tokenPath, "utf8")), {
+        access_token: "second",
+      });
+      assert.deepStrictEqual(readdirSync(dir), ["token.json"]);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

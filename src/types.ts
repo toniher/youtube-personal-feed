@@ -1,5 +1,15 @@
 import { z } from "zod";
 
+export const youtubeIdInputSchema = z
+  .string()
+  .min(1, "YouTube ID cannot be empty.")
+  .max(128, "YouTube ID must be 128 characters or fewer.")
+  .regex(/^[A-Za-z0-9_-]+$/, "Invalid YouTube ID format.");
+
+export const queryInputSchema = z
+  .string()
+  .max(200, "Query must be 200 characters or fewer.");
+
 export const subscriptionItemSchema = z.object({
   channelId: z.string(),
   title: z.string(),

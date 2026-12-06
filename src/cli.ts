@@ -2,6 +2,7 @@
 
 import { parseArgs } from "node:util";
 import { z } from "zod";
+import { queryInputSchema, youtubeIdInputSchema } from "./types.js";
 import { createClient } from "./youtube.js";
 import { getVersion } from "./version.js";
 
@@ -106,7 +107,7 @@ async function main(): Promise<void> {
       });
       const { query, limit } = validateOptions(
         z.object({
-          query: z.string().optional(),
+          query: queryInputSchema.optional(),
           limit: limitSchema(1, 500, 50),
         }),
         values,
@@ -129,7 +130,7 @@ async function main(): Promise<void> {
         "since-days": sinceDays,
       } = validateOptions(
         z.object({
-          "channel-id": z.string().optional(),
+          "channel-id": youtubeIdInputSchema.optional(),
           limit: limitSchema(1, 200, 20),
           "since-days": limitSchema(1, 365, 1).optional(),
         }),
@@ -147,14 +148,15 @@ async function main(): Promise<void> {
       const { positionals, values } = getParseResult(args, {
         limit: { type: "string" },
       });
-      const [channelId] = positionals;
-      if (!channelId || positionals.length > 1)
+      const [rawChannelId] = positionals;
+      if (!rawChannelId || positionals.length > 1)
         fail("uploads requires exactly one channel ID.");
-      const { limit } = validateOptions(
+      const { channelId, limit } = validateOptions(
         z.object({
+          channelId: youtubeIdInputSchema,
           limit: limitSchema(1, 50, 15),
         }),
-        values,
+        { ...values, channelId: rawChannelId },
       );
       const videos = await client.listUploads(channelId, limit, true);
       console.log(JSON.stringify({ count: videos.length, videos }, null, 2));
@@ -164,14 +166,15 @@ async function main(): Promise<void> {
       const { positionals, values } = getParseResult(args, {
         limit: { type: "string" },
       });
-      const [playlistId] = positionals;
-      if (!playlistId || positionals.length > 1)
+      const [rawPlaylistId] = positionals;
+      if (!rawPlaylistId || positionals.length > 1)
         fail("playlist requires exactly one playlist ID.");
-      const { limit } = validateOptions(
+      const { playlistId, limit } = validateOptions(
         z.object({
+          playlistId: youtubeIdInputSchema,
           limit: limitSchema(1, 50, 15),
         }),
-        values,
+        { ...values, playlistId: rawPlaylistId },
       );
       const videos = await client.listPlaylist(playlistId, limit, true);
       console.log(JSON.stringify({ count: videos.length, videos }, null, 2));
@@ -193,9 +196,13 @@ async function main(): Promise<void> {
     }
     case "video": {
       const { positionals } = getParseResult(args, {});
-      const [videoId] = positionals;
-      if (!videoId || positionals.length > 1)
+      const [rawVideoId] = positionals;
+      if (!rawVideoId || positionals.length > 1)
         fail("video requires exactly one video ID.");
+      const { videoId } = validateOptions(
+        z.object({ videoId: youtubeIdInputSchema }),
+        { videoId: rawVideoId },
+      );
       console.log(
         JSON.stringify(await client.getVideoDetail(videoId), null, 2),
       );
