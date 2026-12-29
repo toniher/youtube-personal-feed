@@ -32,7 +32,7 @@ function text(payload: unknown): {
   content: [{ type: "text"; text: string }];
 } {
   return {
-    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(payload) }],
   };
 }
 

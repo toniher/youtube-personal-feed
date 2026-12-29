@@ -20,6 +20,13 @@ export const MAX_SUBSCRIPTION_PAGES = 50;
 export const FEED_CONCURRENCY = 10;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 
+export const SUBSCRIPTIONS_FIELDS =
+  "items(snippet(title,description,publishedAt,resourceId/channelId,thumbnails/default/url)),nextPageToken";
+export const PLAYLIST_ITEMS_FIELDS =
+  "items(contentDetails/videoId,snippet(title,description,publishedAt,channelId,channelTitle,videoOwnerChannelId,videoOwnerChannelTitle)),nextPageToken";
+export const VIDEO_DETAIL_FIELDS =
+  "items(snippet(title,description,publishedAt,channelId,channelTitle,liveBroadcastContent),contentDetails/duration,statistics(viewCount,likeCount,commentCount))";
+
 const QUOTA_ERROR_REASONS = new Set([
   "quotaExceeded",
   "dailyLimitExceeded",
@@ -46,6 +53,12 @@ interface CacheEntry<T> {
   value: T;
 }
 
+interface PlaylistCacheValue {
+  items: FeedVideo[];
+  fetchedMax: number;
+  exhausted: boolean;
+}
+
 interface SubscriptionsCacheState {
   expiresAt: number;
   items: SubscriptionItem[];
@@ -53,6 +66,22 @@ interface SubscriptionsCacheState {
   seenPageTokens: Set<string>;
   pagesFetched: number;
   complete: boolean;
+}
+
+function getFreshCache<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+): T | undefined {
+  const cached = cache.get(key);
+  if (!cached) return undefined;
+  if (cached.expiresAt <= Date.now()) {
+    cache.delete(key);
+    return undefined;
+  }
+  // Refresh Map insertion order for LRU eviction.
+  cache.delete(key);
+  cache.set(key, cached);
+  return cached.value;
 }
 
 function setBoundedCache<T>(
@@ -193,8 +222,13 @@ export class YouTubeClient {
   private youtube: youtube_v3.Youtube;
   private subscriptionsCache: SubscriptionsCacheState | null = null;
   private subscriptionsInFlight: Promise<void> = Promise.resolve();
-  private playlistCache = new Map<string, CacheEntry<FeedVideo[]>>();
+  private playlistCache = new Map<string, CacheEntry<PlaylistCacheValue>>();
+  private playlistInFlight = new Map<
+    string,
+    { targetMax: number; promise: Promise<FeedVideo[]> }
+  >();
   private videoCache = new Map<string, CacheEntry<VideoDetail>>();
+  private videoInFlight = new Map<string, Promise<VideoDetail>>();
 
   constructor(auth: OAuth2Client, youtubeClient?: youtube_v3.Youtube) {
     this.auth = auth;
@@ -296,6 +330,7 @@ export class YouTubeClient {
           mine: true,
           maxResults: 50,
           pageToken: state.nextPageToken,
+          fields: SUBSCRIPTIONS_FIELDS,
         })
         .catch(YouTubeClient.mapError);
 
@@ -353,40 +388,80 @@ export class YouTubeClient {
     forceRefresh = false,
   ): Promise<FeedVideo[]> {
     const key = playlistId;
-    const cached = this.playlistCache.get(key);
-    if (!forceRefresh && cached) {
-      if (cached.expiresAt > Date.now()) {
-        return cached.value.slice(0, maxResults);
+    const targetMax = Math.min(maxResults, 50);
+    if (!forceRefresh) {
+      const cached = getFreshCache(this.playlistCache, key);
+      if (
+        cached &&
+        (cached.exhausted ||
+          cached.fetchedMax >= targetMax ||
+          cached.items.length >= targetMax)
+      ) {
+        return cached.items.slice(0, maxResults);
       }
-      this.playlistCache.delete(key);
+      const pending = this.playlistInFlight.get(key);
+      if (pending && pending.targetMax >= targetMax) {
+        const items = await pending.promise;
+        return items.slice(0, maxResults);
+      }
     }
-    const out: FeedVideo[] = [];
-    const res = await this.api.playlistItems
-      .list({
-        part: ["snippet", "contentDetails"],
-        playlistId,
-        maxResults: Math.min(maxResults, 50),
-      })
-      .catch(YouTubeClient.mapError);
-    for (const item of res.data.items ?? []) {
-      const videoId = item.contentDetails?.videoId;
-      const snippet = item.snippet;
-      if (!videoId || !snippet) continue;
-      const channelId = snippet.videoOwnerChannelId ?? snippet.channelId ?? "";
-      out.push({
-        videoId,
-        title: snippet.title ?? "(untitled)",
-        channelId,
-        channelTitle:
-          snippet.videoOwnerChannelTitle ?? snippet.channelTitle ?? channelId,
-        publishedAt: snippet.publishedAt ?? "",
-        videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
-        description: snippet.description ?? undefined,
-      });
+
+    const promise = (async () => {
+      const out: FeedVideo[] = [];
+      const res = await this.api.playlistItems
+        .list({
+          part: ["snippet", "contentDetails"],
+          playlistId,
+          maxResults: targetMax,
+          fields: PLAYLIST_ITEMS_FIELDS,
+        })
+        .catch(YouTubeClient.mapError);
+      for (const item of res.data.items ?? []) {
+        const videoId = item.contentDetails?.videoId;
+        const snippet = item.snippet;
+        if (!videoId || !snippet) continue;
+        const channelId =
+          snippet.videoOwnerChannelId ?? snippet.channelId ?? "";
+        out.push({
+          videoId,
+          title: snippet.title ?? "(untitled)",
+          channelId,
+          channelTitle:
+            snippet.videoOwnerChannelTitle ?? snippet.channelTitle ?? channelId,
+          publishedAt: snippet.publishedAt ?? "",
+          videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+          description: snippet.description ?? undefined,
+        });
+      }
+      const unique = dedupeByVideoId(out);
+      const exhausted = !res.data.nextPageToken;
+      const existing = !forceRefresh
+        ? getFreshCache(this.playlistCache, key)
+        : undefined;
+      if (
+        !existing ||
+        unique.length >= existing.items.length ||
+        targetMax >= existing.fetchedMax
+      ) {
+        setBoundedCache(
+          this.playlistCache,
+          key,
+          { items: unique, fetchedMax: targetMax, exhausted },
+          UPLOADS_TTL_MS,
+        );
+      }
+      return unique;
+    })();
+
+    this.playlistInFlight.set(key, { targetMax, promise });
+    try {
+      const items = await promise;
+      return items.slice(0, maxResults);
+    } finally {
+      if (this.playlistInFlight.get(key)?.promise === promise) {
+        this.playlistInFlight.delete(key);
+      }
     }
-    const unique = dedupeByVideoId(out);
-    setBoundedCache(this.playlistCache, key, unique, UPLOADS_TTL_MS);
-    return unique.slice(0, maxResults);
   }
 
   async getLikedVideos(
@@ -397,40 +472,52 @@ export class YouTubeClient {
   }
 
   async getVideoDetail(videoId: string): Promise<VideoDetail> {
-    const cached = this.videoCache.get(videoId);
-    if (cached) {
-      if (cached.expiresAt > Date.now()) return cached.value;
-      this.videoCache.delete(videoId);
-    }
+    const cached = getFreshCache(this.videoCache, videoId);
+    if (cached) return cached;
 
-    const res = await this.api.videos
-      .list({
-        part: ["snippet", "contentDetails", "statistics"],
-        id: [videoId],
-      })
-      .catch(YouTubeClient.mapError);
-    const item = res.data.items?.[0];
-    if (!item) throw new Error(`Video not found: ${videoId}`);
-    const snippet = item.snippet;
-    const detail: VideoDetail = {
-      videoId,
-      title: snippet?.title ?? "(untitled)",
-      channelId: snippet?.channelId ?? "",
-      channelTitle: snippet?.channelTitle ?? "",
-      publishedAt: snippet?.publishedAt ?? "",
-      videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
-      channelUrl: snippet?.channelId
-        ? `https://www.youtube.com/channel/${encodeURIComponent(snippet.channelId)}`
-        : "",
-      description: snippet?.description ?? undefined,
-      duration: item.contentDetails?.duration ?? null,
-      viewCount: item.statistics?.viewCount ?? null,
-      likeCount: item.statistics?.likeCount ?? null,
-      commentCount: item.statistics?.commentCount ?? null,
-      liveBroadcastContent: snippet?.liveBroadcastContent ?? "none",
-    };
-    setBoundedCache(this.videoCache, videoId, detail, UPLOADS_TTL_MS);
-    return detail;
+    const pending = this.videoInFlight.get(videoId);
+    if (pending) return pending;
+
+    const promise = (async () => {
+      const res = await this.api.videos
+        .list({
+          part: ["snippet", "contentDetails", "statistics"],
+          id: [videoId],
+          fields: VIDEO_DETAIL_FIELDS,
+        })
+        .catch(YouTubeClient.mapError);
+      const item = res.data.items?.[0];
+      if (!item) throw new Error(`Video not found: ${videoId}`);
+      const snippet = item.snippet;
+      const detail: VideoDetail = {
+        videoId,
+        title: snippet?.title ?? "(untitled)",
+        channelId: snippet?.channelId ?? "",
+        channelTitle: snippet?.channelTitle ?? "",
+        publishedAt: snippet?.publishedAt ?? "",
+        videoUrl: `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`,
+        channelUrl: snippet?.channelId
+          ? `https://www.youtube.com/channel/${encodeURIComponent(snippet.channelId)}`
+          : "",
+        description: snippet?.description ?? undefined,
+        duration: item.contentDetails?.duration ?? null,
+        viewCount: item.statistics?.viewCount ?? null,
+        likeCount: item.statistics?.likeCount ?? null,
+        commentCount: item.statistics?.commentCount ?? null,
+        liveBroadcastContent: snippet?.liveBroadcastContent ?? "none",
+      };
+      setBoundedCache(this.videoCache, videoId, detail, UPLOADS_TTL_MS);
+      return detail;
+    })();
+
+    this.videoInFlight.set(videoId, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.videoInFlight.get(videoId) === promise) {
+        this.videoInFlight.delete(videoId);
+      }
+    }
   }
 
   /**
@@ -487,16 +574,26 @@ export class YouTubeClient {
     if (fatalError !== null) {
       throw fatalError;
     }
-    const all = uploadsByChannel
-      .flat()
-      .filter(
-        (video) => !since || new Date(video.publishedAt).getTime() >= since,
-      );
-    all.sort(
-      (a, b) =>
-        new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime(),
-    );
-    return dedupeByVideoId(all).slice(0, limit);
+
+    const byVideoId = new Map<
+      string,
+      { video: FeedVideo; timestamp: number }
+    >();
+    for (const uploads of uploadsByChannel) {
+      for (const video of uploads) {
+        const parsed = Date.parse(video.publishedAt);
+        if (since !== null && !(parsed >= since)) continue;
+        const timestamp = Number.isNaN(parsed) ? -Infinity : parsed;
+        const existing = byVideoId.get(video.videoId);
+        if (!existing || timestamp > existing.timestamp) {
+          byVideoId.set(video.videoId, { video, timestamp });
+        }
+      }
+    }
+
+    const ranked = Array.from(byVideoId.values());
+    ranked.sort((a, b) => b.timestamp - a.timestamp);
+    return ranked.slice(0, limit).map((entry) => entry.video);
   }
 }
 

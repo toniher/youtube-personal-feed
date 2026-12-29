@@ -23,8 +23,11 @@ import {
   MAX_CACHE_ENTRIES,
   MAX_SUBSCRIPTION_PAGES,
   persistTokens,
+  PLAYLIST_ITEMS_FIELDS,
   QuotaError,
+  SUBSCRIPTIONS_FIELDS,
   uploadsPlaylistId,
+  VIDEO_DETAIL_FIELDS,
   YouTubeClient,
 } from "../src/youtube.js";
 
@@ -1006,5 +1009,266 @@ test("buildFeed skips per-channel errors but fails fast on QuotaError and AuthEr
   assert.ok(
     uploadsAuth.mock.callCount() <= FEED_CONCURRENCY,
     `expected <= ${FEED_CONCURRENCY} calls, got ${uploadsAuth.mock.callCount()}`,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Medium & low impact optimizations (fields masks, cache sizing, singleflight)
+// ---------------------------------------------------------------------------
+
+test("YouTube API requests include partial-response fields masks", async (t) => {
+  const subsMock = t.mock.fn(async () => makeSubPage(1, 2, undefined));
+  const playlistMock = t.mock.fn(async () => ({ data: { items: [] } }));
+  const videosMock = t.mock.fn(async () => ({
+    data: {
+      items: [
+        {
+          snippet: {
+            title: "Vid",
+            channelId: "UC1",
+            channelTitle: "Chan",
+            publishedAt: "2026-01-01T00:00:00Z",
+          },
+        },
+      ],
+    },
+  }));
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMock },
+      playlistItems: { list: playlistMock },
+      videos: { list: videosMock },
+    } as never,
+  );
+
+  await client.listSubscriptions(5);
+  await client.listPlaylist("PL1", 5);
+  await client.getVideoDetail("v1");
+
+  const subArgs = (subsMock.mock.calls[0] as { arguments: unknown[] })
+    .arguments[0] as Record<string, unknown>;
+  const plArgs = (playlistMock.mock.calls[0] as { arguments: unknown[] })
+    .arguments[0] as Record<string, unknown>;
+  const vidArgs = (videosMock.mock.calls[0] as { arguments: unknown[] })
+    .arguments[0] as Record<string, unknown>;
+
+  assert.strictEqual(subArgs.fields, SUBSCRIPTIONS_FIELDS);
+  assert.strictEqual(plArgs.fields, PLAYLIST_ITEMS_FIELDS);
+  assert.strictEqual(vidArgs.fields, VIDEO_DETAIL_FIELDS);
+});
+
+test("listPlaylist avoids returning truncated cache after small-limit fetch when playlist has more items", async (t) => {
+  const playlistMock = t.mock.fn(
+    async ({ maxResults }: { maxResults: number }) => ({
+      data: {
+        items: Array.from({ length: maxResults }, (_, i) => ({
+          contentDetails: { videoId: `v${i}` },
+          snippet: {
+            title: `Video ${i}`,
+            videoOwnerChannelId: "UC1",
+            videoOwnerChannelTitle: "Chan 1",
+            publishedAt: "2026-06-01T00:00:00Z",
+          },
+        })),
+        nextPageToken: "has-more",
+      },
+    }),
+  );
+  const client = new YouTubeClient(
+    {} as never,
+    { playlistItems: { list: playlistMock } } as never,
+  );
+
+  // Small forceRefresh fetch (e.g. list_channel_uploads with maxResults=3)
+  const small = await client.listPlaylist("UU1", 3, true);
+  assert.strictEqual(small.length, 3);
+  assert.strictEqual(playlistMock.mock.callCount(), 1);
+
+  // Larger cached fetch (e.g. buildFeed requesting 15) must re-fetch 15 instead of returning 3
+  const larger = await client.listPlaylist("UU1", 15, false);
+  assert.strictEqual(larger.length, 15);
+  assert.strictEqual(playlistMock.mock.callCount(), 2);
+
+  // Exhausted playlist (no nextPageToken) serves larger maxResults from cache without re-fetching
+  const shortMock = t.mock.fn(async () => ({
+    data: {
+      items: [
+        {
+          contentDetails: { videoId: "only1" },
+          snippet: {
+            title: "Only 1",
+            videoOwnerChannelId: "UC2",
+            videoOwnerChannelTitle: "Chan 2",
+            publishedAt: "2026-06-01T00:00:00Z",
+          },
+        },
+      ],
+      nextPageToken: undefined,
+    },
+  }));
+  const shortClient = new YouTubeClient(
+    {} as never,
+    { playlistItems: { list: shortMock } } as never,
+  );
+  await shortClient.listPlaylist("UU2", 3, true);
+  const allFromShort = await shortClient.listPlaylist("UU2", 15, false);
+  assert.strictEqual(allFromShort.length, 1);
+  assert.strictEqual(shortMock.mock.callCount(), 1);
+});
+
+test("listPlaylist and getVideoDetail deduplicate concurrent cold-cache requests", async (t) => {
+  const playlistMock = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 15));
+    return {
+      data: {
+        items: Array.from({ length: 10 }, (_, i) => ({
+          contentDetails: { videoId: `pv${i}` },
+          snippet: {
+            title: `PV ${i}`,
+            videoOwnerChannelId: "UC1",
+            videoOwnerChannelTitle: "Chan",
+            publishedAt: "2026-06-01T00:00:00Z",
+          },
+        })),
+      },
+    };
+  });
+  const videosMock = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 15));
+    return {
+      data: {
+        items: [
+          {
+            snippet: {
+              title: "Singleflight Video",
+              channelId: "UC1",
+              channelTitle: "Chan",
+              publishedAt: "2026-06-01T00:00:00Z",
+            },
+          },
+        ],
+      },
+    };
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      playlistItems: { list: playlistMock },
+      videos: { list: videosMock },
+    } as never,
+  );
+
+  const [pl10, pl4] = await Promise.all([
+    client.listPlaylist("PL_SF", 10),
+    client.listPlaylist("PL_SF", 4),
+  ]);
+  assert.strictEqual(pl10.length, 10);
+  assert.strictEqual(pl4.length, 4);
+  assert.strictEqual(playlistMock.mock.callCount(), 1);
+
+  const [vA, vB] = await Promise.all([
+    client.getVideoDetail("vid_sf"),
+    client.getVideoDetail("vid_sf"),
+  ]);
+  assert.strictEqual(vA.title, "Singleflight Video");
+  assert.strictEqual(vB.title, "Singleflight Video");
+  assert.strictEqual(videosMock.mock.callCount(), 1);
+});
+
+test("videoCache refreshes recency on read (LRU eviction)", async (t) => {
+  const videosMock = t.mock.fn(async ({ id }: { id: string[] }) => ({
+    data: {
+      items: [
+        {
+          snippet: {
+            title: `Video ${id[0]}`,
+            channelId: "UC1",
+            channelTitle: "Chan",
+            publishedAt: "2026-01-01T00:00:00Z",
+          },
+        },
+      ],
+    },
+  }));
+  const client = new YouTubeClient(
+    {} as never,
+    { videos: { list: videosMock } } as never,
+  );
+
+  for (let i = 0; i < MAX_CACHE_ENTRIES; i += 1) {
+    await client.getVideoDetail(`vid_${i}`);
+  }
+  // Touch vid_0 so vid_1 becomes least-recently used
+  await client.getVideoDetail("vid_0");
+  // Insert one new item to trigger eviction
+  await client.getVideoDetail(`vid_${MAX_CACHE_ENTRIES}`);
+
+  const callsBefore = videosMock.mock.callCount();
+  await client.getVideoDetail("vid_0");
+  assert.strictEqual(videosMock.mock.callCount(), callsBefore);
+  await client.getVideoDetail("vid_1");
+  assert.strictEqual(videosMock.mock.callCount(), callsBefore + 1);
+});
+
+test("buildFeed keeps newest duplicate timestamp and sorts undated items last", async (t) => {
+  const subsMock = t.mock.fn(async () => makeSubPage(1, 2, undefined));
+  const uploadsMock = t.mock.fn(
+    async ({ playlistId }: { playlistId: string }) => {
+      if (playlistId === "UU1") {
+        return {
+          data: {
+            items: [
+              {
+                contentDetails: { videoId: "dup" },
+                snippet: {
+                  title: "Dup Older",
+                  videoOwnerChannelId: "UC1",
+                  videoOwnerChannelTitle: "Chan 1",
+                  publishedAt: "2026-01-01T00:00:00Z",
+                },
+              },
+              {
+                contentDetails: { videoId: "undated" },
+                snippet: {
+                  title: "Undated",
+                  videoOwnerChannelId: "UC1",
+                  videoOwnerChannelTitle: "Chan 1",
+                  publishedAt: "",
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        data: {
+          items: [
+            {
+              contentDetails: { videoId: "dup" },
+              snippet: {
+                title: "Dup Newer",
+                videoOwnerChannelId: "UC2",
+                videoOwnerChannelTitle: "Chan 2",
+                publishedAt: "2026-06-01T00:00:00Z",
+              },
+            },
+          ],
+        },
+      };
+    },
+  );
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMock },
+      playlistItems: { list: uploadsMock },
+    } as never,
+  );
+
+  const feed = await client.buildFeed(10, null);
+  assert.deepStrictEqual(
+    feed.map((v) => v.title),
+    ["Dup Newer", "Undated"],
   );
 });

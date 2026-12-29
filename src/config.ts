@@ -10,7 +10,11 @@ export const PROJECT_ROOT = resolve(
   "..",
 );
 
+let envLoaded = false;
+
 export function loadEnv(): void {
+  if (envLoaded) return;
+  envLoaded = true;
   const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
   for (const envPath of [
     join(PROJECT_ROOT, ".env"),
