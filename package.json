@@ -46,8 +46,9 @@
     "pre-commit": "npm run precommit"
   },
   "dependencies": {
+    "@googleapis/youtube": "^42.0.0",
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "googleapis": "^191.0.0",
+    "google-auth-library": "^11.4.1",
     "zod": "^4.4.3"
   },
   "devDependencies": {

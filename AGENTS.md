@@ -7,7 +7,7 @@ This repository provides an MCP (Model Context Protocol) server and a CLI for a 
 - **Name:** `youtube-personal-feed`
 - **Runtime:** Node.js (>= 18), TypeScript (ES2022 / NodeNext ESM)
 - **Protocol:** MCP over `stdio` transport (`@modelcontextprotocol/sdk`)
-- **API Integration:** YouTube Data API v3 via `googleapis` and `google-auth-library`
+- **API Integration:** YouTube Data API v3 via `@googleapis/youtube` and `google-auth-library`
 - **Interfaces:** MCP over stdio and JSON-output CLI
 - **Key Purpose:** List subscriptions, build subscription video feeds, query channel uploads, and retrieve video details.
 
@@ -104,7 +104,7 @@ Keep `package.json` `bin`, `files`, and `prepack` entries aligned with the compi
 - `buildFeed` / `list_feed` / `youtube-personal-feed feed` aggregates recent uploads across subscriptions and sorts the combined videos by publication date.
 - Its optional `channelId` filter limits the result to one subscribed channel. If the ID is not subscribed, the implementation fetches that channel directly.
 - `listUploads` / `list_channel_uploads` / `youtube-personal-feed uploads` directly retrieves uploads for one channel, whether or not the user subscribes to it.
-- `buildFeed` fetches subscription uploads in batches of 10 to balance responsiveness with API load. Preserve bounded concurrency when changing it.
+- `buildFeed` fetches subscription uploads with a bounded concurrency of 10 to balance responsiveness with API load. Preserve bounded concurrency when changing it.
 
 ### 5. Credentials & Token Security
 - OAuth tokens are saved outside the repository at `~/.config/youtube-personal-mcp/token.json` (or `$XDG_CONFIG_HOME/youtube-personal-mcp/token.json`) with restrictive file permissions (`0o600`).

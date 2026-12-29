@@ -17,10 +17,13 @@ import {
   type FeedVideo,
 } from "../src/types.js";
 import {
+  AuthError,
   dedupeByVideoId,
+  FEED_CONCURRENCY,
   MAX_CACHE_ENTRIES,
   MAX_SUBSCRIPTION_PAGES,
   persistTokens,
+  QuotaError,
   uploadsPlaylistId,
   YouTubeClient,
 } from "../src/youtube.js";
@@ -168,7 +171,7 @@ test("listPlaylist caches results and serves from cache on second call", async (
 
   const youtube = {
     playlistItems: { list: listMock },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -184,7 +187,7 @@ test("listPlaylist bypasses cache when forceRefresh is true", async (t) => {
 
   const youtube = {
     playlistItems: { list: listMock },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -199,7 +202,7 @@ test("listUploads converts UC channel ID to UU playlist ID", async (t) => {
 
   const youtube = {
     playlistItems: { list: listMock },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -270,7 +273,7 @@ test("buildFeed sorts videos by publishedAt descending", async (t) => {
   const youtube = {
     subscriptions: { list: subsMock as never },
     playlistItems: { list: uploadsMock as never },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -332,7 +335,7 @@ test("buildFeed filters by sinceDays", async (t) => {
   const youtube = {
     subscriptions: { list: subsMock as never },
     playlistItems: { list: uploadsMock as never },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -396,7 +399,7 @@ test("buildFeed limits results to the requested limit", async (t) => {
   const youtube = {
     subscriptions: { list: subsMock as never },
     playlistItems: { list: uploadsMock as never },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -459,7 +462,7 @@ test("buildFeed deduplicates videos across channels", async (t) => {
   const youtube = {
     subscriptions: { list: subsMock as never },
     playlistItems: { list: uploadsMock as never },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -501,7 +504,7 @@ test("listSubscriptions filters by query case-insensitively", async (t) => {
 
   const youtube = {
     subscriptions: { list: listMock },
-  } as unknown as ReturnType<typeof import("googleapis").google.youtube>;
+  } as unknown as import("@googleapis/youtube").youtube_v3.Youtube;
   const auth = {} as never;
   const client = new YouTubeClient(auth, youtube);
 
@@ -720,4 +723,288 @@ test("videoCache evicts oldest entries beyond MAX_CACHE_ENTRIES", async (t) => {
   // Oldest entry (vid_0) was evicted and triggers a fresh fetch
   await client.getVideoDetail("vid_0");
   assert.strictEqual(videosMock.mock.callCount(), callsBefore + 1);
+});
+
+// ---------------------------------------------------------------------------
+// High-impact performance behaviors (lazy pagination, filter shortcut, pool)
+// ---------------------------------------------------------------------------
+
+function makeSubPage(start: number, count: number, nextPageToken?: string) {
+  return {
+    data: {
+      items: Array.from({ length: count }, (_, i) => {
+        const n = start + i;
+        return {
+          snippet: {
+            title: `Channel ${n}`,
+            resourceId: { channelId: `UC${n}` },
+            description: "",
+            thumbnails: { default: { url: null } },
+            publishedAt: null,
+          },
+        };
+      }),
+      nextPageToken,
+    },
+  };
+}
+
+test("listSubscriptions paginates lazily and resumes from cached nextPageToken", async (t) => {
+  const listMock = t.mock.fn(async ({ pageToken }: { pageToken?: string }) => {
+    if (!pageToken) return makeSubPage(1, 50, "page-2");
+    if (pageToken === "page-2") return makeSubPage(51, 50, "page-3");
+    return makeSubPage(101, 25, undefined);
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: listMock } } as never,
+  );
+
+  const first10 = await client.listSubscriptions(10);
+  assert.strictEqual(first10.length, 10);
+  assert.strictEqual(listMock.mock.callCount(), 1);
+
+  // Still satisfied by page 1 cache
+  const first40 = await client.listSubscriptions(40);
+  assert.strictEqual(first40.length, 40);
+  assert.strictEqual(listMock.mock.callCount(), 1);
+
+  // Resumes from page-2 without re-fetching page 1 or fetching page 3
+  const first75 = await client.listSubscriptions(75);
+  assert.strictEqual(first75.length, 75);
+  assert.strictEqual(first75[74]?.channelId, "UC75");
+  assert.strictEqual(listMock.mock.callCount(), 2);
+
+  // Query for item on page 3 resumes from page-3
+  const queried = await client.listSubscriptions(10, "channel 120");
+  assert.strictEqual(queried.length, 1);
+  assert.strictEqual(queried[0]?.channelId, "UC120");
+  assert.strictEqual(listMock.mock.callCount(), 3);
+});
+
+test("listSubscriptions stops early for query once maxResults matches are found", async (t) => {
+  const listMock = t.mock.fn(async ({ pageToken }: { pageToken?: string }) => {
+    if (!pageToken) {
+      return {
+        data: {
+          items: [
+            {
+              snippet: {
+                title: "Tech One",
+                resourceId: { channelId: "UC1" },
+              },
+            },
+            {
+              snippet: {
+                title: "Cooking",
+                resourceId: { channelId: "UC2" },
+              },
+            },
+            {
+              snippet: {
+                title: "Tech Two",
+                resourceId: { channelId: "UC3" },
+              },
+            },
+          ],
+          nextPageToken: "page-2",
+        },
+      };
+    }
+    return makeSubPage(10, 50, undefined);
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: listMock } } as never,
+  );
+
+  const matches = await client.listSubscriptions(2, "tech");
+  assert.strictEqual(matches.length, 2);
+  assert.strictEqual(listMock.mock.callCount(), 1);
+});
+
+test("listSubscriptions serializes concurrent cold-cache requests", async (t) => {
+  const listMock = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 10));
+    return makeSubPage(1, 50, "page-2");
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: listMock } } as never,
+  );
+
+  const [a, b] = await Promise.all([
+    client.listSubscriptions(10),
+    client.listSubscriptions(10),
+  ]);
+  assert.strictEqual(a.length, 10);
+  assert.strictEqual(b.length, 10);
+  assert.strictEqual(listMock.mock.callCount(), 1);
+});
+
+test("buildFeed with channelIdFilter skips subscriptions.list", async (t) => {
+  const subsMock = t.mock.fn(async () => makeSubPage(1, 50, undefined));
+  const uploadsMock = t.mock.fn(
+    async ({ playlistId }: { playlistId: string }) => ({
+      data: {
+        items: [
+          {
+            contentDetails: { videoId: "vid-direct" },
+            snippet: {
+              title: `From ${playlistId}`,
+              videoOwnerChannelId: "UCtarget",
+              videoOwnerChannelTitle: "Target Channel",
+              publishedAt: "2026-06-01T00:00:00Z",
+            },
+          },
+        ],
+      },
+    }),
+  );
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMock },
+      playlistItems: { list: uploadsMock },
+    } as never,
+  );
+
+  const feed = await client.buildFeed(10, null, "UCtarget");
+  assert.strictEqual(subsMock.mock.callCount(), 0);
+  assert.strictEqual(uploadsMock.mock.callCount(), 1);
+  assert.strictEqual(feed.length, 1);
+  assert.strictEqual(feed[0]?.title, "From UUtarget");
+});
+
+test("buildFeed uses bounded sliding concurrency without per-batch blocking", async (t) => {
+  const channelCount = 25;
+  const subsMock = t.mock.fn(async () =>
+    makeSubPage(0, channelCount, undefined),
+  );
+
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let slowChannelDone = false;
+  let startedPastFirstBatchWhileSlowActive = false;
+
+  const uploadsMock = t.mock.fn(
+    async ({ playlistId }: { playlistId: string }) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      const num = Number(playlistId.slice(2));
+      if (num >= FEED_CONCURRENCY && !slowChannelDone) {
+        startedPastFirstBatchWhileSlowActive = true;
+      }
+      await new Promise((r) => setTimeout(r, num === 0 ? 45 : 2));
+      if (num === 0) slowChannelDone = true;
+      inFlight -= 1;
+      return {
+        data: {
+          items: [
+            {
+              contentDetails: { videoId: `v-${num}` },
+              snippet: {
+                title: `Video ${num}`,
+                videoOwnerChannelId: `UC${num}`,
+                videoOwnerChannelTitle: `Chan ${num}`,
+                publishedAt: "2026-06-01T00:00:00Z",
+              },
+            },
+          ],
+        },
+      };
+    },
+  );
+
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMock },
+      playlistItems: { list: uploadsMock },
+    } as never,
+  );
+
+  const feed = await client.buildFeed(50, null);
+  assert.strictEqual(feed.length, channelCount);
+  assert.ok(maxInFlight <= FEED_CONCURRENCY, `maxInFlight=${maxInFlight}`);
+  assert.ok(maxInFlight > 1, `expected concurrency > 1, got ${maxInFlight}`);
+  assert.strictEqual(startedPastFirstBatchWhileSlowActive, true);
+});
+
+test("buildFeed skips per-channel errors but fails fast on QuotaError and AuthError", async (t) => {
+  // Per-channel error is skipped
+  const subsTwo = t.mock.fn(async () => makeSubPage(1, 2, undefined));
+  const uploadsPartial = t.mock.fn(
+    async ({ playlistId }: { playlistId: string }) => {
+      if (playlistId === "UU1") {
+        throw Object.assign(new Error("Request failed with status code 403"), {
+          errors: [{ reason: "playlistItemsNotAccessible" }],
+        });
+      }
+      return {
+        data: {
+          items: [
+            {
+              contentDetails: { videoId: "ok-vid" },
+              snippet: {
+                title: "OK",
+                videoOwnerChannelId: "UC2",
+                videoOwnerChannelTitle: "Channel 2",
+                publishedAt: "2026-06-01T00:00:00Z",
+              },
+            },
+          ],
+        },
+      };
+    },
+  );
+  const partialClient = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsTwo },
+      playlistItems: { list: uploadsPartial },
+    } as never,
+  );
+  const partialFeed = await partialClient.buildFeed(10, null);
+  assert.strictEqual(partialFeed.length, 1);
+  assert.strictEqual(partialFeed[0]?.videoId, "ok-vid");
+
+  // QuotaError aborts remaining channels and propagates
+  const subsMany = t.mock.fn(async () => makeSubPage(1, 30, undefined));
+  const uploadsQuota = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 2));
+    throw Object.assign(new Error("Quota exceeded"), {
+      errors: [{ reason: "quotaExceeded" }],
+    });
+  });
+  const quotaClient = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMany },
+      playlistItems: { list: uploadsQuota },
+    } as never,
+  );
+  await assert.rejects(() => quotaClient.buildFeed(10, null), QuotaError);
+  assert.ok(
+    uploadsQuota.mock.callCount() <= FEED_CONCURRENCY,
+    `expected <= ${FEED_CONCURRENCY} calls, got ${uploadsQuota.mock.callCount()}`,
+  );
+
+  // AuthError aborts remaining channels and propagates
+  const uploadsAuth = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 2));
+    throw new Error("invalid_grant");
+  });
+  const authClient = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMany },
+      playlistItems: { list: uploadsAuth },
+    } as never,
+  );
+  await assert.rejects(() => authClient.buildFeed(10, null), AuthError);
+  assert.ok(
+    uploadsAuth.mock.callCount() <= FEED_CONCURRENCY,
+    `expected <= ${FEED_CONCURRENCY} calls, got ${uploadsAuth.mock.callCount()}`,
+  );
 });

@@ -3,8 +3,12 @@
 import { parseArgs } from "node:util";
 import { z } from "zod";
 import { queryInputSchema, youtubeIdInputSchema } from "./types.js";
-import { createClient } from "./youtube.js";
 import { getVersion } from "./version.js";
+
+async function loadClient() {
+  const { createClient } = await import("./youtube.js");
+  return createClient();
+}
 
 const usage = `Usage: youtube-personal-feed <command> [options]
 
@@ -97,8 +101,6 @@ async function main(): Promise<void> {
     fail(`Unknown command: ${command}.`);
   }
 
-  const client = createClient();
-
   switch (command) {
     case "subscriptions": {
       const { values } = getParseResult(args, {
@@ -112,6 +114,7 @@ async function main(): Promise<void> {
         }),
         values,
       );
+      const client = await loadClient();
       const subscriptions = await client.listSubscriptions(limit, query);
       console.log(
         JSON.stringify({ count: subscriptions.length, subscriptions }, null, 2),
@@ -136,6 +139,7 @@ async function main(): Promise<void> {
         }),
         values,
       );
+      const client = await loadClient();
       const videos = await client.buildFeed(
         limit,
         sinceDays !== undefined ? sinceDays : null,
@@ -158,6 +162,7 @@ async function main(): Promise<void> {
         }),
         { ...values, channelId: rawChannelId },
       );
+      const client = await loadClient();
       const videos = await client.listUploads(channelId, limit, true);
       console.log(JSON.stringify({ count: videos.length, videos }, null, 2));
       return;
@@ -176,6 +181,7 @@ async function main(): Promise<void> {
         }),
         { ...values, playlistId: rawPlaylistId },
       );
+      const client = await loadClient();
       const videos = await client.listPlaylist(playlistId, limit, true);
       console.log(JSON.stringify({ count: videos.length, videos }, null, 2));
       return;
@@ -190,6 +196,7 @@ async function main(): Promise<void> {
         }),
         values,
       );
+      const client = await loadClient();
       const videos = await client.getLikedVideos(limit, true);
       console.log(JSON.stringify({ count: videos.length, videos }, null, 2));
       return;
@@ -203,6 +210,7 @@ async function main(): Promise<void> {
         z.object({ videoId: youtubeIdInputSchema }),
         { videoId: rawVideoId },
       );
+      const client = await loadClient();
       console.log(
         JSON.stringify(await client.getVideoDetail(videoId), null, 2),
       );

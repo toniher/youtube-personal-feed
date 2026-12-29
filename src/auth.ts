@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { platform } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { Auth, google } from "googleapis";
+import { CodeChallengeMethod, OAuth2Client } from "google-auth-library";
 import { loadEnv, YOUTUBE_SCOPE } from "./config.js";
 import { persistTokens } from "./youtube.js";
 
@@ -72,7 +72,7 @@ async function main(): Promise<void> {
   }
 
   let redirectUri = "";
-  let oauth: InstanceType<typeof google.auth.OAuth2> | null = null;
+  let oauth: OAuth2Client | null = null;
   let expectedState = "";
   let codeVerifier = "";
   let exchanging = false;
@@ -170,7 +170,7 @@ async function main(): Promise<void> {
   });
 
   redirectUri = `http://127.0.0.1:${port}`;
-  oauth = new google.auth.OAuth2({
+  oauth = new OAuth2Client({
     clientId: process.env.CLIENT_ID,
     clientSecret: process.env.CLIENT_SECRET,
     redirectUri,
@@ -188,7 +188,7 @@ async function main(): Promise<void> {
     scope: [YOUTUBE_SCOPE],
     state: expectedState,
     code_challenge: pkce.codeChallenge,
-    code_challenge_method: Auth.CodeChallengeMethod.S256,
+    code_challenge_method: CodeChallengeMethod.S256,
   });
   console.log(
     "\nOpen this URL in your browser and sign in with your YouTube account:\n",

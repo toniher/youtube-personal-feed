@@ -8,7 +8,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { google } from "googleapis";
+import { youtube, type youtube_v3 } from "@googleapis/youtube";
+import { OAuth2Client } from "google-auth-library";
 import { loadEnv, tokenFilePath } from "./config.js";
 import type { FeedVideo, SubscriptionItem, VideoDetail } from "./types.js";
 
@@ -16,6 +17,7 @@ const SUBSCRIPTIONS_TTL_MS = 30 * 60 * 1000;
 const UPLOADS_TTL_MS = 10 * 60 * 1000;
 export const MAX_CACHE_ENTRIES = 500;
 export const MAX_SUBSCRIPTION_PAGES = 50;
+export const FEED_CONCURRENCY = 10;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 
 const QUOTA_ERROR_REASONS = new Set([
@@ -42,6 +44,15 @@ export function uploadsPlaylistId(channelId: string): string {
 interface CacheEntry<T> {
   expiresAt: number;
   value: T;
+}
+
+interface SubscriptionsCacheState {
+  expiresAt: number;
+  items: SubscriptionItem[];
+  nextPageToken?: string;
+  seenPageTokens: Set<string>;
+  pagesFetched: number;
+  complete: boolean;
 }
 
 function setBoundedCache<T>(
@@ -117,8 +128,6 @@ export class AuthError extends Error {}
 
 export class QuotaError extends Error {}
 
-type OAuth2Client = InstanceType<typeof google.auth.OAuth2>;
-
 function readTokens(): Record<string, unknown> | null {
   const path = tokenFilePath();
   try {
@@ -130,7 +139,7 @@ function readTokens(): Record<string, unknown> | null {
 
 function createOAuthClient(): OAuth2Client {
   const { CLIENT_ID, CLIENT_SECRET } = process.env as Record<string, string>;
-  const client = new google.auth.OAuth2({
+  const client = new OAuth2Client({
     clientId: CLIENT_ID,
     clientSecret: CLIENT_SECRET,
   });
@@ -181,15 +190,16 @@ export function persistTokens(
 
 export class YouTubeClient {
   auth: OAuth2Client;
-  private youtube: ReturnType<typeof google.youtube>;
-  private subscriptionsCache: CacheEntry<SubscriptionItem[]> | null = null;
+  private youtube: youtube_v3.Youtube;
+  private subscriptionsCache: SubscriptionsCacheState | null = null;
+  private subscriptionsInFlight: Promise<void> = Promise.resolve();
   private playlistCache = new Map<string, CacheEntry<FeedVideo[]>>();
   private videoCache = new Map<string, CacheEntry<VideoDetail>>();
 
-  constructor(auth: OAuth2Client, youtube?: ReturnType<typeof google.youtube>) {
+  constructor(auth: OAuth2Client, youtubeClient?: youtube_v3.Youtube) {
     this.auth = auth;
     this.youtube =
-      youtube ?? google.youtube({ version: "v3", auth: this.auth as never });
+      youtubeClient ?? youtube({ version: "v3", auth: this.auth as never });
   }
 
   private get api() {
@@ -238,45 +248,63 @@ export class YouTubeClient {
     maxResults = 50,
     query?: string,
   ): Promise<SubscriptionItem[]> {
-    const fresh =
-      this.subscriptionsCache && this.subscriptionsCache.expiresAt > Date.now();
-    let items: SubscriptionItem[];
-    if (fresh) {
-      items = this.subscriptionsCache!.value;
-    } else {
-      items = await this.fetchAllSubscriptions();
-      this.subscriptionsCache = {
-        expiresAt: Date.now() + SUBSCRIPTIONS_TTL_MS,
-        value: items,
-      };
-    }
-    if (query) {
-      const q = query.toLowerCase();
-      items = items.filter((s) => s.title.toLowerCase().includes(q));
+    const q = query ? query.toLowerCase() : undefined;
+    const task = this.subscriptionsInFlight.then(() =>
+      this.ensureSubscriptionsLoaded(maxResults, q),
+    );
+    this.subscriptionsInFlight = task.then(
+      () => undefined,
+      () => undefined,
+    );
+    const items = await task;
+    if (q) {
+      return items
+        .filter((s) => s.title.toLowerCase().includes(q))
+        .slice(0, maxResults);
     }
     return items.slice(0, maxResults);
   }
 
-  private async fetchAllSubscriptions(): Promise<SubscriptionItem[]> {
-    const out: SubscriptionItem[] = [];
-    const seenPageTokens = new Set<string>();
-    let pageToken: string | undefined;
-    let pages = 0;
-    do {
+  private async ensureSubscriptionsLoaded(
+    maxResults: number,
+    q: string | undefined,
+  ): Promise<SubscriptionItem[]> {
+    const now = Date.now();
+    const existing = this.subscriptionsCache;
+    const state: SubscriptionsCacheState =
+      existing && existing.expiresAt > now
+        ? existing
+        : {
+            expiresAt: now + SUBSCRIPTIONS_TTL_MS,
+            items: [],
+            seenPageTokens: new Set<string>(),
+            pagesFetched: 0,
+            complete: false,
+          };
+
+    let matchedCount = q
+      ? state.items.reduce(
+          (count, s) => count + (s.title.toLowerCase().includes(q) ? 1 : 0),
+          0,
+        )
+      : state.items.length;
+
+    while (!state.complete && matchedCount < maxResults) {
       const res = await this.api.subscriptions
         .list({
           part: ["snippet"],
           mine: true,
           maxResults: 50,
-          pageToken,
+          pageToken: state.nextPageToken,
         })
         .catch(YouTubeClient.mapError);
+
       for (const s of res.data.items ?? []) {
         const snippet = s.snippet;
         if (!snippet) continue;
         const channelId = snippet.resourceId?.channelId;
         if (!channelId) continue;
-        out.push({
+        const item: SubscriptionItem = {
           channelId,
           title: snippet.title ?? "(untitled)",
           handle: null,
@@ -284,21 +312,30 @@ export class YouTubeClient {
           thumbnailUrl: snippet.thumbnails?.default?.url ?? null,
           publishedAt: snippet.publishedAt ?? null,
           channelUrl: `https://www.youtube.com/channel/${encodeURIComponent(channelId)}`,
-        });
+        };
+        state.items.push(item);
+        if (!q || item.title.toLowerCase().includes(q)) {
+          matchedCount += 1;
+        }
       }
-      pages += 1;
+
+      state.pagesFetched += 1;
       const next = res.data.nextPageToken ?? undefined;
       if (
         !next ||
-        seenPageTokens.has(next) ||
-        pages >= MAX_SUBSCRIPTION_PAGES
+        state.seenPageTokens.has(next) ||
+        state.pagesFetched >= MAX_SUBSCRIPTION_PAGES
       ) {
-        break;
+        state.nextPageToken = undefined;
+        state.complete = true;
+      } else {
+        state.seenPageTokens.add(next);
+        state.nextPageToken = next;
       }
-      seenPageTokens.add(next);
-      pageToken = next;
-    } while (pageToken);
-    return out;
+      this.subscriptionsCache = state;
+    }
+
+    return state.items;
   }
 
   async listUploads(
@@ -403,12 +440,11 @@ export class YouTubeClient {
    *
    * Quota cost (YouTube Data API v3, approx. per call with default 15 uploads
    * per channel and 500 max subscriptions):
-   *   - subscriptions.list: 1 unit per page (up to ~10 pages for 500 subs)
-   *   - playlistItems.list: 1 unit per channel (10 channels per batch,
-   *     bounded concurrency; channels beyond the first 10 share results)
+   *   - subscriptions.list: 1 unit per page (up to ~10 pages for 500 subs;
+   *     skipped when channelIdFilter is provided)
+   *   - playlistItems.list: 1 unit per channel (bounded sliding concurrency of 10)
    *
    * Default 10,000 units/day quota supports roughly hundreds of feed builds.
-   * Each channel beyond the first batch of 10 adds ~1 unit.
    */
   async buildFeed(
     limit: number,
@@ -417,37 +453,39 @@ export class YouTubeClient {
   ): Promise<FeedVideo[]> {
     const since =
       sinceDays != null ? Date.now() - sinceDays * 24 * 60 * 60 * 1000 : null;
-    const subscriptions = await this.listSubscriptions(500);
-    let channels = subscriptions;
-    if (channelIdFilter) {
-      channels = subscriptions.filter((s) => s.channelId === channelIdFilter);
-      if (channels.length === 0) {
-        channels = [
-          {
-            channelId: channelIdFilter,
-            title: "",
-            handle: null,
-            description: "",
-            thumbnailUrl: null,
-            publishedAt: null,
-            channelUrl: "",
-          },
-        ];
-      }
-    }
-    const uploadsByChannel: FeedVideo[][] = [];
-    for (let start = 0; start < channels.length; start += 10) {
-      const batch = channels.slice(start, start + 10);
-      const uploads = await Promise.all(
-        batch.map(async (sub) => {
+    const channelIds = channelIdFilter
+      ? [channelIdFilter]
+      : (await this.listSubscriptions(500)).map((s) => s.channelId);
+
+    const uploadsByChannel: FeedVideo[][] = Array.from(
+      { length: channelIds.length },
+      () => [],
+    );
+    let cursor = 0;
+    let fatalError: unknown = null;
+
+    const workerCount = Math.min(FEED_CONCURRENCY, channelIds.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (fatalError === null) {
+          const idx = cursor;
+          if (idx >= channelIds.length) break;
+          cursor += 1;
+          const channelId = channelIds[idx];
+          if (!channelId) continue;
           try {
-            return await this.listUploads(sub.channelId, 15);
-          } catch {
-            return [];
+            uploadsByChannel[idx] = await this.listUploads(channelId, 15);
+          } catch (err) {
+            if (err instanceof AuthError || err instanceof QuotaError) {
+              fatalError ??= err;
+              break;
+            }
           }
-        }),
-      );
-      uploadsByChannel.push(...uploads);
+        }
+      }),
+    );
+    if (fatalError !== null) {
+      throw fatalError;
     }
     const all = uploadsByChannel
       .flat()
