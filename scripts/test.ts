@@ -5,12 +5,14 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import assert from "node:assert";
 import { buildBrowserCommand, isValidOAuthState } from "../src/auth.js";
+import { loadEnv } from "../src/config.js";
 import {
   queryInputSchema,
   youtubeIdInputSchema,
@@ -1271,4 +1273,201 @@ test("buildFeed keeps newest duplicate timestamp and sorts undated items last", 
     feed.map((v) => v.title),
     ["Dup Newer", "Undated"],
   );
+});
+
+// ---------------------------------------------------------------------------
+// Regression tests (401/403 mapping, loadEnv retry, pagination dedupe, races)
+// ---------------------------------------------------------------------------
+
+test("mapError throws AuthError for structured HTTP 401 without 401 in message and buildFeed aborts", async (t) => {
+  const gaxios401 = Object.assign(
+    new Error("Request had invalid authentication credentials."),
+    {
+      status: 401,
+      response: {
+        status: 401,
+        data: {
+          error: {
+            code: 401,
+            errors: [{ reason: "authError" }],
+          },
+        },
+      },
+    },
+  );
+  assert.throws(() => YouTubeClient.mapError(gaxios401), AuthError);
+
+  const subsMany = t.mock.fn(async () => makeSubPage(1, 25, undefined));
+  const uploads401 = t.mock.fn(async () => {
+    await new Promise((r) => setTimeout(r, 2));
+    throw gaxios401;
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsMany },
+      playlistItems: { list: uploads401 },
+    } as never,
+  );
+  await assert.rejects(() => client.buildFeed(10, null), AuthError);
+  assert.ok(
+    uploads401.mock.callCount() <= FEED_CONCURRENCY,
+    `expected <= ${FEED_CONCURRENCY} calls, got ${uploads401.mock.callCount()}`,
+  );
+});
+
+test("mapError does not turn unlisted structured 403 reason into QuotaError and buildFeed skips that channel", async (t) => {
+  const unlisted403 = Object.assign(new Error("Forbidden (403) for playlist"), {
+    status: 403,
+    response: {
+      status: 403,
+      data: {
+        error: {
+          code: 403,
+          errors: [{ reason: "playlistOperationUnsupported" }],
+        },
+      },
+    },
+  });
+  assert.throws(
+    () => YouTubeClient.mapError(unlisted403),
+    (err: Error) =>
+      !(err instanceof QuotaError) &&
+      err.message.includes("playlistOperationUnsupported"),
+  );
+
+  const subsTwo = t.mock.fn(async () => makeSubPage(1, 2, undefined));
+  const uploadsMock = t.mock.fn(
+    async ({ playlistId }: { playlistId: string }) => {
+      if (playlistId === "UU1") throw unlisted403;
+      return {
+        data: {
+          items: [
+            {
+              contentDetails: { videoId: "vid-ok" },
+              snippet: {
+                title: "Channel 2 Video",
+                videoOwnerChannelId: "UC2",
+                videoOwnerChannelTitle: "Channel 2",
+                publishedAt: "2026-06-01T00:00:00Z",
+              },
+            },
+          ],
+        },
+      };
+    },
+  );
+  const client = new YouTubeClient(
+    {} as never,
+    {
+      subscriptions: { list: subsTwo },
+      playlistItems: { list: uploadsMock },
+    } as never,
+  );
+  const feed = await client.buildFeed(10, null);
+  assert.strictEqual(feed.length, 1);
+  assert.strictEqual(feed[0]?.videoId, "vid-ok");
+});
+
+test("loadEnv retries when credentials were missing on first call and loads newly created .env", () => {
+  const origClientId = process.env.CLIENT_ID;
+  const origClientSecret = process.env.CLIENT_SECRET;
+  const root = mkdtempSync(join(tmpdir(), "yt-personal-feed-env-"));
+  try {
+    delete process.env.CLIENT_ID;
+    delete process.env.CLIENT_SECRET;
+    const envFile = join(root, ".env");
+
+    // First call before .env exists leaves credentials unset and must not permanently latch
+    loadEnv([envFile]);
+    assert.strictEqual(process.env.CLIENT_ID, undefined);
+    assert.strictEqual(process.env.CLIENT_SECRET, undefined);
+
+    // Creating .env afterwards is picked up on the next loadEnv() call
+    writeFileSync(envFile, "CLIENT_ID=late-id\nCLIENT_SECRET=late-secret\n");
+    loadEnv([envFile]);
+    assert.strictEqual(process.env.CLIENT_ID, "late-id");
+    assert.strictEqual(process.env.CLIENT_SECRET, "late-secret");
+
+    // Once both credentials exist, loadEnv() skips reloading overwritten file
+    writeFileSync(envFile, "CLIENT_ID=other-id\nCLIENT_SECRET=other-secret\n");
+    loadEnv([envFile]);
+    assert.strictEqual(process.env.CLIENT_ID, "late-id");
+    assert.strictEqual(process.env.CLIENT_SECRET, "late-secret");
+  } finally {
+    if (origClientId === undefined) delete process.env.CLIENT_ID;
+    else process.env.CLIENT_ID = origClientId;
+    if (origClientSecret === undefined) delete process.env.CLIENT_SECRET;
+    else process.env.CLIENT_SECRET = origClientSecret;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("listSubscriptions deduplicates overlapping channels when resuming pagination", async (t) => {
+  const listMock = t.mock.fn(async ({ pageToken }: { pageToken?: string }) => {
+    if (!pageToken) {
+      // Channels UC1..UC3
+      return makeSubPage(1, 3, "page-2");
+    }
+    // Page 2 shifts and repeats UC3 before UC4..UC5
+    return makeSubPage(3, 3, undefined);
+  });
+  const client = new YouTubeClient(
+    {} as never,
+    { subscriptions: { list: listMock } } as never,
+  );
+
+  const page1 = await client.listSubscriptions(3);
+  assert.deepStrictEqual(
+    page1.map((s) => s.channelId),
+    ["UC1", "UC2", "UC3"],
+  );
+
+  const all = await client.listSubscriptions(5);
+  assert.deepStrictEqual(
+    all.map((s) => s.channelId),
+    ["UC1", "UC2", "UC3", "UC4", "UC5"],
+  );
+  assert.strictEqual(listMock.mock.callCount(), 2);
+});
+
+test("listPlaylist smaller forceRefresh does not clobber larger in-flight request and buildFeed handles multiple undated items", async (t) => {
+  const playlistMock = t.mock.fn(
+    async ({ maxResults }: { maxResults: number }) => {
+      await new Promise((r) => setTimeout(r, maxResults === 15 ? 25 : 10));
+      return {
+        data: {
+          items: Array.from({ length: maxResults }, (_, i) => ({
+            contentDetails: { videoId: `v-${i}` },
+            snippet: {
+              title: `Video ${i}`,
+              videoOwnerChannelId: "UC1",
+              videoOwnerChannelTitle: "Chan",
+              publishedAt: "",
+            },
+          })),
+          nextPageToken: "more",
+        },
+      };
+    },
+  );
+  const client = new YouTubeClient(
+    {} as never,
+    { playlistItems: { list: playlistMock } } as never,
+  );
+
+  const p15 = client.listPlaylist("PL_RACE", 15, false);
+  const p3Refresh = client.listPlaylist("PL_RACE", 3, true);
+  // Arrives while both p15 and p3Refresh are in flight; should share p15, not fire a 3rd request
+  const p12 = client.listPlaylist("PL_RACE", 12, false);
+
+  const [r15, r3, r12] = await Promise.all([p15, p3Refresh, p12]);
+  assert.strictEqual(r15.length, 15);
+  assert.strictEqual(r3.length, 3);
+  assert.strictEqual(r12.length, 12);
+  assert.strictEqual(playlistMock.mock.callCount(), 2);
+
+  // Multiple undated items sort deterministically without NaN comparator results
+  const feed = await client.buildFeed(5, null, "UC1");
+  assert.strictEqual(feed.length, 5);
 });

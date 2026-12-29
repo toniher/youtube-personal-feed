@@ -10,16 +10,14 @@ export const PROJECT_ROOT = resolve(
   "..",
 );
 
-let envLoaded = false;
-
-export function loadEnv(): void {
-  if (envLoaded) return;
-  envLoaded = true;
+export function loadEnv(envPaths?: string[]): void {
+  if (process.env.CLIENT_ID && process.env.CLIENT_SECRET) return;
   const configDir = process.env.XDG_CONFIG_HOME || join(homedir(), ".config");
-  for (const envPath of [
+  const paths = envPaths ?? [
     join(PROJECT_ROOT, ".env"),
     join(configDir, "youtube-personal-mcp", ".env"),
-  ]) {
+  ];
+  for (const envPath of paths) {
     try {
       loadEnvFile(envPath);
     } catch {}

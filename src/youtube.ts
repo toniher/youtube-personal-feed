@@ -27,6 +27,8 @@ export const PLAYLIST_ITEMS_FIELDS =
 export const VIDEO_DETAIL_FIELDS =
   "items(snippet(title,description,publishedAt,channelId,channelTitle,liveBroadcastContent),contentDetails/duration,statistics(viewCount,likeCount,commentCount))";
 
+const AUTH_ERROR_REASONS = new Set(["authError", "required"]);
+
 const QUOTA_ERROR_REASONS = new Set([
   "quotaExceeded",
   "dailyLimitExceeded",
@@ -62,6 +64,7 @@ interface PlaylistCacheValue {
 interface SubscriptionsCacheState {
   expiresAt: number;
   items: SubscriptionItem[];
+  seenChannelIds: Set<string>;
   nextPageToken?: string;
   seenPageTokens: Set<string>;
   pagesFetched: number;
@@ -104,6 +107,19 @@ function setBoundedCache<T>(
     cache.delete(oldest);
   }
   cache.set(key, { expiresAt: now + ttlMs, value });
+}
+
+function extractApiErrorStatus(err: unknown): number | undefined {
+  if (!err || typeof err !== "object") return undefined;
+  const record = err as Record<string, unknown>;
+  if (typeof record.status === "number") return record.status;
+  if (typeof record.code === "number") return record.code;
+  const response = record.response;
+  if (response && typeof response === "object") {
+    const status = (response as Record<string, unknown>).status;
+    if (typeof status === "number") return status;
+  }
+  return undefined;
 }
 
 function extractApiErrorReason(err: unknown): string | undefined {
@@ -242,6 +258,12 @@ export class YouTubeClient {
 
   public static mapError(err: unknown): never {
     const reason = extractApiErrorReason(err);
+    const status = extractApiErrorStatus(err);
+    if (status === 401 || (reason && AUTH_ERROR_REASONS.has(reason))) {
+      throw new AuthError(
+        "YouTube authorization failed or was revoked. Re-run `youtube-personal-feed-auth` (or `npm run auth`).",
+      );
+    }
     if (reason && QUOTA_ERROR_REASONS.has(reason)) {
       throw new QuotaError(
         "YouTube API quota exceeded (default 10,000 units/day). Wait until tomorrow or request more quota.",
@@ -251,6 +273,11 @@ export class YouTubeClient {
       throw new Error(`YouTube API access denied (${reason}).`);
     }
     const message = err instanceof Error ? err.message : String(err);
+    if (reason) {
+      throw new Error(
+        `YouTube API error (${reason}): ${sanitizeErrorMessage(message)}`,
+      );
+    }
     if (/(quotaExceeded|quota exceeded|dailyLimitExceeded)/i.test(message)) {
       throw new QuotaError(
         "YouTube API quota exceeded (default 10,000 units/day). Wait until tomorrow or request more quota.",
@@ -311,6 +338,7 @@ export class YouTubeClient {
         : {
             expiresAt: now + SUBSCRIPTIONS_TTL_MS,
             items: [],
+            seenChannelIds: new Set<string>(),
             seenPageTokens: new Set<string>(),
             pagesFetched: 0,
             complete: false,
@@ -338,7 +366,8 @@ export class YouTubeClient {
         const snippet = s.snippet;
         if (!snippet) continue;
         const channelId = snippet.resourceId?.channelId;
-        if (!channelId) continue;
+        if (!channelId || state.seenChannelIds.has(channelId)) continue;
+        state.seenChannelIds.add(channelId);
         const item: SubscriptionItem = {
           channelId,
           title: snippet.title ?? "(untitled)",
@@ -453,7 +482,10 @@ export class YouTubeClient {
       return unique;
     })();
 
-    this.playlistInFlight.set(key, { targetMax, promise });
+    const currentInFlight = this.playlistInFlight.get(key);
+    if (!currentInFlight || targetMax >= currentInFlight.targetMax) {
+      this.playlistInFlight.set(key, { targetMax, promise });
+    }
     try {
       const items = await promise;
       return items.slice(0, maxResults);
@@ -583,7 +615,9 @@ export class YouTubeClient {
       for (const video of uploads) {
         const parsed = Date.parse(video.publishedAt);
         if (since !== null && !(parsed >= since)) continue;
-        const timestamp = Number.isNaN(parsed) ? -Infinity : parsed;
+        const timestamp = Number.isNaN(parsed)
+          ? Number.MIN_SAFE_INTEGER
+          : parsed;
         const existing = byVideoId.get(video.videoId);
         if (!existing || timestamp > existing.timestamp) {
           byVideoId.set(video.videoId, { video, timestamp });
@@ -592,7 +626,9 @@ export class YouTubeClient {
     }
 
     const ranked = Array.from(byVideoId.values());
-    ranked.sort((a, b) => b.timestamp - a.timestamp);
+    ranked.sort((a, b) =>
+      b.timestamp > a.timestamp ? 1 : b.timestamp < a.timestamp ? -1 : 0,
+    );
     return ranked.slice(0, limit).map((entry) => entry.video);
   }
 }
